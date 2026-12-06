@@ -875,7 +875,7 @@ mod tests {
         path::{Path, PathBuf},
     };
 
-    use super::{StateError, StateStore, TrackedNoteState};
+    use super::{StateError, StateStore, TrackedNoteState, create_private_dir_all};
     use crate::models::Workspace;
 
     fn fixture_state(workspace: Workspace) -> TrackedNoteState {
@@ -1538,7 +1538,7 @@ mod tests {
         let state = capture("note-id", Workspace::Personal, &local_path);
         // What an older build wrote: `-` left bare in the key.
         let tracked = store.root().join("tracked");
-        fs::create_dir_all(&tracked).expect("tracked directory should create");
+        create_private_dir_all(&tracked).expect("tracked directory should create");
         fs::write(
             tracked.join("personal--note-id.json"),
             serde_json::to_vec(&state).expect("state should serialize"),
