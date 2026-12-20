@@ -1,7 +1,7 @@
 use reqwest::{Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use url::Url;
@@ -40,6 +40,7 @@ pub(crate) struct HackmdClient {
     snapshots: snapshot::NoteSnapshotCache,
     /// Built on the first `image_url` fetch; see [`remote::Fetcher`].
     images: std::sync::OnceLock<remote::Fetcher>,
+    note_writes: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl HackmdClient {
@@ -70,7 +71,27 @@ impl HackmdClient {
             account,
             snapshots,
             images: std::sync::OnceLock::new(),
+            note_writes: std::sync::Mutex::default(),
         })
+    }
+
+    /// Held by edit, update and push from the read they judge until the write
+    /// is confirmed. `HackMD` has no conditional write, so without it two calls
+    /// in this server could pass the same check and the second would discard
+    /// the first. Other processes and the web editor still can. Push takes the
+    /// sync lock first; nothing takes them in the other order.
+    pub(crate) async fn lock_note_writes(&self, note_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        // One per note, so a slow write to one does not stall the others. A
+        // guard or a waiter holds its own reference; the rest are dropped here.
+        let lock = {
+            let mut locks = self
+                .note_writes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            Arc::clone(locks.entry(note_id.to_owned()).or_default())
+        };
+        lock.lock_owned().await
     }
 
     /// Always asks `HackMD`, and refreshes the cached `userPath` on the way,
@@ -1295,6 +1316,26 @@ mod tests {
 
     use super::{HackmdClient, HackmdError, NO_BODY, retry_after, snapshot};
     use crate::config::Config;
+
+    #[tokio::test]
+    async fn a_note_lock_is_kept_only_while_held_or_awaited() {
+        use futures_util::FutureExt;
+
+        let client = HackmdClient::new(Config::for_loopback_test("http://127.0.0.1:9/v1", None))
+            .expect("client should build");
+        let kept = || client.note_writes.lock().expect("map should lock").len();
+
+        drop(client.lock_note_writes("a").await);
+        let held = client.lock_note_writes("b").await;
+        assert_eq!(kept(), 1);
+
+        let mut waiter = Box::pin(client.lock_note_writes("b"));
+        assert!((&mut waiter).now_or_never().is_none());
+        drop(held);
+        drop(client.lock_note_writes("c").await);
+        assert_eq!(kept(), 2, "the waiter keeps b's lock");
+        drop(waiter.await);
+    }
 
     #[test]
     fn retry_delay_uses_hackmd_reset_header_as_fallback() {

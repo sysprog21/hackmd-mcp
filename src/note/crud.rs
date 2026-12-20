@@ -616,6 +616,8 @@ pub(crate) async fn update_note(
         return Ok(Err(resolution));
     };
 
+    let _writes = client.lock_note_writes(&note.note_id).await;
+
     // A metadata-only change resends the body it reads here. expected_hash is
     // checked against that same read, so what goes back is the body the agent
     // saw; an edit landing between this read and the PATCH is still reverted,
