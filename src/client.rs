@@ -866,7 +866,7 @@ impl HackmdClient {
             };
             let status = response.status();
             let response_validator = response.headers().get(reqwest::header::ETAG).cloned();
-            let retry_after = retry_after(response.headers());
+            let retry_after = retry_after(status, response.headers());
             let rate_limit = RateLimitHeaders::from_headers(response.headers());
 
             // A write whose reply nobody reads is done once its status says so.
@@ -1047,10 +1047,11 @@ pub(crate) fn append_segments(base: &Url, path_segments: &[&str]) -> Result<Url,
 }
 
 /// Reads how long the server asked us to wait, preferring the standard header
-/// and falling back to `HackMD`'s own rate-limit reset. A reset further out
-/// than the maximum backoff is not retried at all: the rate-limit error is
-/// returned straight away.
-fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+/// and, for a 429, falling back to `HackMD`'s own rate-limit reset. The reset
+/// says nothing about when a server error clears, so those keep the ordinary
+/// backoff. A wait further out than the maximum backoff is not retried at all:
+/// the rate-limit error is returned straight away.
+fn retry_after(status: StatusCode, headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     if let Some(value) = headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
@@ -1062,7 +1063,9 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
             return target.duration_since(SystemTime::now()).ok();
         }
     }
-    parse_header(headers, "x-ratelimit-userreset").map(Duration::from_secs)
+    parse_header(headers, "x-ratelimit-userreset")
+        .filter(|_| status == StatusCode::TOO_MANY_REQUESTS)
+        .map(Duration::from_secs)
 }
 
 async fn sleep_before_retry(
@@ -1300,13 +1303,16 @@ mod tests {
             "x-ratelimit-userreset",
             reqwest::header::HeaderValue::from_static("4"),
         );
-        assert_eq!(retry_after(&headers), Some(Duration::from_secs(4)));
+        let limited = reqwest::StatusCode::TOO_MANY_REQUESTS;
+        let broken = reqwest::StatusCode::BAD_GATEWAY;
+        assert_eq!(retry_after(limited, &headers), Some(Duration::from_secs(4)));
+        assert_eq!(retry_after(broken, &headers), None);
 
         headers.insert(
             reqwest::header::RETRY_AFTER,
             reqwest::header::HeaderValue::from_static("2"),
         );
-        assert_eq!(retry_after(&headers), Some(Duration::from_secs(2)));
+        assert_eq!(retry_after(broken, &headers), Some(Duration::from_secs(2)));
     }
 
     use crate::{
