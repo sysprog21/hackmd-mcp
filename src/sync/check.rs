@@ -66,8 +66,16 @@ pub(crate) async fn check_note_sync(
     local_path: &Path,
 ) -> Result<CheckNoteSyncOutput, CheckNoteSyncError> {
     files.allow(local_path)?;
-    // The record first: an untracked path fails before its file is read.
-    let tracked = files.state().load_for_local_path(local_path)?;
+
+    // The record first: an untracked path fails before its file is read. A
+    // failed load may be a pull or push halfway through saving the record, so
+    // look again once none is. Only then, so an ordinary check never waits.
+    let tracked = if let Ok(tracked) = files.state().load_for_local_path(local_path) {
+        tracked
+    } else {
+        let _sync = files.sync_lock().await;
+        files.state().load_for_local_path(local_path)?
+    };
     // Only looking needs no large-file confirmation, but the maximum holds.
     let local = read_local_body(files, local_path, true)?;
     let remote_note = client
@@ -151,6 +159,48 @@ mod tests {
             );
         }
         assert_eq!(fixture.finish().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_untracked_file_is_refused_after_a_second_look() {
+        let directory = tempfile::tempdir().expect("temp directory should create");
+        let local_path = directory.path().join("note.md");
+        fs::write(&local_path, "body").expect("local fixture should write");
+        let fixture = SequenceServer::spawn_scenarios([]);
+        let files = crate::local::LocalFiles::new(directory.path().join("state"), None);
+
+        assert!(matches!(
+            check_note_sync(&fixture.client(), &files, &local_path).await,
+            Err(super::CheckNoteSyncError::State(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_record_saved_while_the_check_waits_is_found() {
+        use futures_util::FutureExt;
+
+        let directory = tempfile::tempdir().expect("temp directory should create");
+        let local_path = directory.path().join("note.md");
+        fs::write(&local_path, "body").expect("local fixture should write");
+        let fixture = SequenceServer::spawn_scenarios([Scenario::new(
+            "GET",
+            "/v1/notes/id",
+            200,
+            r#"{"id":"id","title":"Note","content":"body"}"#,
+        )]);
+        let client = fixture.client();
+        let files = crate::local::LocalFiles::new(directory.path().join("state"), None);
+
+        // As a pull holds it, with the record not yet saved.
+        let sync = files.sync_lock().await;
+        let mut check = Box::pin(check_note_sync(&client, &files, &local_path));
+        assert!((&mut check).now_or_never().is_none());
+        crate::fixture::tracked_files(directory.path(), "id", &local_path, "body");
+        drop(sync);
+
+        let output = check.await.expect("the second look should find it");
+        assert_eq!(output.status, SyncStatus::InSync);
+        assert_eq!(fixture.finish().len(), 1);
     }
 
     #[tokio::test]

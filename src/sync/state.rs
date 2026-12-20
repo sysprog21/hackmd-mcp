@@ -327,6 +327,62 @@ impl StateStore {
         })
     }
 
+    /// Untracks every other note naming the file about to be written at
+    /// `local_path`, as that file will be canonicalized once written: a final
+    /// symlink is replaced by the write, not followed. Only the sidecars go,
+    /// one removal each, so a record is never left half removed; the caller
+    /// then calls [`Self::restore`] or [`Self::discard`] with what is returned.
+    pub(crate) fn retire_displaced(
+        &self,
+        local_path: &Path,
+        workspace: &Workspace,
+        internal_id: &str,
+    ) -> Result<Vec<RetiredRecord>, StateError> {
+        self.guarded(|| {
+            let canonical = match fs::symlink_metadata(local_path) {
+                Ok(metadata) if !metadata.is_symlink() => fs::canonicalize(local_path)?,
+                _ => crate::local::resolve_entry(local_path),
+            };
+            // Read them all first, so only a removal can fail partway.
+            let mut retired = Vec::new();
+            for other in self.scan()? {
+                if other.state.local_path == canonical
+                    && !other.state.is_note(workspace, internal_id)
+                    && let Some(sidecar) = read_if_present(&other.paths.sidecar)?
+                {
+                    retired.push(RetiredRecord {
+                        paths: other.paths,
+                        sidecar,
+                    });
+                }
+            }
+            for record in &retired {
+                remove_if_present(&record.paths.sidecar)
+                    .inspect_err(|_| drop(put_back(&retired)))?;
+            }
+            Ok(retired)
+        })
+    }
+
+    /// Tracks the retired records again, for a write that failed and so left
+    /// the file as they describe it. A record saved meanwhile is newer and
+    /// kept.
+    pub(crate) fn restore(&self, retired: &[RetiredRecord]) -> Result<(), StateError> {
+        self.guarded(|| put_back(retired))
+    }
+
+    /// Removes the baselines of retired records once the write has landed.
+    pub(crate) fn discard(&self, retired: Vec<RetiredRecord>) -> Result<(), StateError> {
+        self.guarded(|| {
+            for record in retired {
+                if !record.paths.sidecar.try_exists()? {
+                    remove_if_present(&record.paths.baseline)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Rewrites only the sidecar of a record that is already persisted, for a
     /// field outside the baseline pair such as the snapshot hash. The baseline
     /// and its hash are untouched, so the pair stays consistent, and a body of
@@ -603,6 +659,12 @@ struct StatePaths {
     baseline: PathBuf,
 }
 
+/// A record untracked ahead of a write: its sidecar as it was on disk.
+pub(crate) struct RetiredRecord {
+    paths: StatePaths,
+    sidecar: Vec<u8>,
+}
+
 /// A sidecar as found on disk: its key, where it and its baseline live, and
 /// what it records.
 struct StoredRecord {
@@ -777,6 +839,16 @@ impl crate::reply::ToolError for StateError {
             | Self::BaselineMismatch { .. } => ErrorKind::SyncState,
         }
     }
+}
+
+/// Writes retired sidecars again, keeping any saved meanwhile.
+fn put_back(retired: &[RetiredRecord]) -> Result<(), StateError> {
+    for record in retired {
+        if !record.paths.sidecar.try_exists()? {
+            write_private_atomic(&record.paths.sidecar, &record.sidecar)?;
+        }
+    }
+    Ok(())
 }
 
 /// Removes a record's pair, baseline first: a sidecar left without its
@@ -1364,6 +1436,63 @@ mod tests {
             Some(1),
         )
         .expect("tracked state should capture")
+    }
+
+    #[test]
+    fn retiring_a_destination_drops_only_other_notes_records_of_it() {
+        let directory = tempfile::tempdir().expect("temporary directory should create");
+        let store = StateStore::new(directory.path().join("state"));
+        let (shared, other) = (
+            directory.path().join("shared.md"),
+            directory.path().join("other.md"),
+        );
+        for (note_id, path) in [("a", &shared), ("c", &other)] {
+            fs::write(path, "baseline").expect("working Markdown should write");
+            store
+                .persist_from_sync(&capture(note_id, Workspace::Personal, path), "baseline")
+                .expect("tracked state should persist");
+        }
+        let ids = || {
+            let mut ids = store
+                .list_tracked()
+                .expect("records should list")
+                .into_iter()
+                .map(|state| state.internal_id)
+                .collect::<Vec<_>>();
+            ids.sort();
+            ids
+        };
+
+        store
+            .retire_displaced(&shared, &Workspace::Personal, "a")
+            .expect("retiring should work");
+        assert_eq!(ids(), ["a", "c"]);
+
+        // A deleted file is still claimed by its record.
+        fs::remove_file(&shared).expect("working Markdown should be removed");
+        let retired = store
+            .retire_displaced(&shared, &Workspace::Personal, "b")
+            .expect("retiring should work");
+        assert_eq!(ids(), ["c"]);
+
+        // A write that failed gets them back, baseline and all.
+        store.restore(&retired).expect("restoring should work");
+        assert_eq!(ids(), ["a", "c"]);
+        let baseline = store
+            .resolve(&Workspace::Personal, "a")
+            .expect("state should read")
+            .expect("record should be back")
+            .paths
+            .baseline;
+        assert!(baseline.exists());
+
+        // One that landed drops the baseline with the record.
+        let retired = store
+            .retire_displaced(&shared, &Workspace::Personal, "b")
+            .expect("retiring should work");
+        store.discard(retired).expect("discarding should work");
+        assert_eq!(ids(), ["c"]);
+        assert!(!baseline.exists());
     }
 
     #[test]

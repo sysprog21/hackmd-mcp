@@ -36,6 +36,7 @@ tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread", "sync", 
 tracing = "0.1"
 tracing-opentelemetry = { version = "0.34", optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "json", "std"] }
+unicode-normalization = "0.1"
 url = "2"
 
 [target.'cfg(unix)'.dependencies]

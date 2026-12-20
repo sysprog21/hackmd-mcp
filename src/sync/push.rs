@@ -236,6 +236,7 @@ pub(crate) async fn push_note(
             return Err(PushNoteError::TrackingMismatch);
         }
     }
+    let _writes = client.lock_note_writes(&note.note_id).await;
     let remote = client
         .get_note_snapshot(&note.workspace, &note.note_id)
         .await?;
@@ -704,6 +705,43 @@ mod tests {
             .load_for_local_path(&local_path)
             .expect("state should still load");
         assert_eq!(loaded.baseline_body, "baseline");
+    }
+
+    #[tokio::test]
+    async fn an_edit_made_during_a_push_sees_what_was_pushed() {
+        const OLD: &str = r#"{"id":"note-id","title":"Note","content":"baseline"}"#;
+        const NEW: &str = r#"{"id":"note-id","title":"Note","content":"local edit"}"#;
+        let directory = tempfile::tempdir().expect("temp directory should create");
+        let local_path = directory.path().join("note.md");
+        fs::write(&local_path, "local edit").expect("local fixture should write");
+        let files =
+            crate::fixture::tracked_files(directory.path(), "note-id", &local_path, "baseline");
+        // The push's fetch, PATCH and read-back, then only the edit's fetch.
+        let fixture =
+            SequenceServer::spawn_repeating([(200, OLD), (202, ""), (200, NEW), (200, NEW)]);
+        let client = fixture.client();
+        let edit = crate::note::edit::EditNoteInput {
+            workspace: None,
+            note_ref: "note-id".to_owned(),
+            refresh: false,
+            patch: "*** Begin Patch\n*** Update File: notes/note-id.md\n@@\n-baseline\n+edited\n*** End Patch"
+                .to_owned(),
+            expected_hash: Some(crate::hash::body_hash("baseline")),
+        };
+
+        let (pushed, edited) = tokio::join!(
+            push_note(
+                &client,
+                &files,
+                input(&local_path, PushStrategy::Safe, false)
+            ),
+            crate::note::edit::edit_note(&client, edit),
+        );
+        assert!(pushed.is_ok());
+        assert!(matches!(
+            edited,
+            Err(crate::note::edit::EditNoteError::BodyChanged(_))
+        ));
     }
 
     #[tokio::test]

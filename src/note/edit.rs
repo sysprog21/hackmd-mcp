@@ -112,6 +112,7 @@ pub(crate) async fn edit_note(
     let NoteResolution::Resolved { note } = resolution else {
         return Ok(Err(resolution));
     };
+    let _writes = client.lock_note_writes(&note.note_id).await;
     let current = client
         .get_note_snapshot(&note.workspace, &note.note_id)
         .await?;
@@ -204,6 +205,33 @@ mod tests {
             edit_note(&client, input).await,
             Err(EditNoteError::Api(HackmdError::ReadbackMismatch { .. }))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_concurrent_edit_sees_the_one_before_it() {
+        const OLD: &str = r#"{"id":"note-id","title":"Title","content":"old\n"}"#;
+        const NEW: &str = r#"{"id":"note-id","title":"Title","content":"new\n"}"#;
+
+        // Fetch, PATCH and read-back for one call, then only the other's fetch.
+        let server =
+            SequenceServer::spawn_repeating([(200, OLD), (202, ""), (200, NEW), (200, NEW)]);
+        let client = server.client();
+        let edit = || EditNoteInput {
+            expected_hash: Some(crate::hash::body_hash("old\n")),
+            ..input(
+                "*** Begin Patch\n*** Update File: notes/note-id.md\n@@\n-old\n+new\n*** End Patch",
+            )
+        };
+
+        let (first, second) = tokio::join!(edit_note(&client, edit()), edit_note(&client, edit()));
+        assert!(
+            matches!(
+                (&first, &second),
+                (Ok(_), Err(EditNoteError::BodyChanged(_)))
+                    | (Err(EditNoteError::BodyChanged(_)), Ok(_))
+            ),
+            "one edit lands and the other is refused"
+        );
     }
 
     #[tokio::test]

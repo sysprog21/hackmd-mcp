@@ -1,7 +1,7 @@
 use reqwest::{Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use url::Url;
@@ -40,6 +40,7 @@ pub(crate) struct HackmdClient {
     snapshots: snapshot::NoteSnapshotCache,
     /// Built on the first `image_url` fetch; see [`remote::Fetcher`].
     images: std::sync::OnceLock<remote::Fetcher>,
+    note_writes: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl HackmdClient {
@@ -70,7 +71,27 @@ impl HackmdClient {
             account,
             snapshots,
             images: std::sync::OnceLock::new(),
+            note_writes: std::sync::Mutex::default(),
         })
+    }
+
+    /// Held by edit, update and push from the read they judge until the write
+    /// is confirmed. `HackMD` has no conditional write, so without it two calls
+    /// in this server could pass the same check and the second would discard
+    /// the first. Other processes and the web editor still can. Push takes the
+    /// sync lock first; nothing takes them in the other order.
+    pub(crate) async fn lock_note_writes(&self, note_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        // One per note, so a slow write to one does not stall the others. A
+        // guard or a waiter holds its own reference; the rest are dropped here.
+        let lock = {
+            let mut locks = self
+                .note_writes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            Arc::clone(locks.entry(note_id.to_owned()).or_default())
+        };
+        lock.lock_owned().await
     }
 
     /// Always asks `HackMD`, and refreshes the cached `userPath` on the way,
@@ -866,7 +887,7 @@ impl HackmdClient {
             };
             let status = response.status();
             let response_validator = response.headers().get(reqwest::header::ETAG).cloned();
-            let retry_after = retry_after(response.headers());
+            let retry_after = retry_after(status, response.headers());
             let rate_limit = RateLimitHeaders::from_headers(response.headers());
 
             // A write whose reply nobody reads is done once its status says so.
@@ -1047,10 +1068,11 @@ pub(crate) fn append_segments(base: &Url, path_segments: &[&str]) -> Result<Url,
 }
 
 /// Reads how long the server asked us to wait, preferring the standard header
-/// and falling back to `HackMD`'s own rate-limit reset. A reset further out
-/// than the maximum backoff is not retried at all: the rate-limit error is
-/// returned straight away.
-fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+/// and, for a 429, falling back to `HackMD`'s own rate-limit reset. The reset
+/// says nothing about when a server error clears, so those keep the ordinary
+/// backoff. A wait further out than the maximum backoff is not retried at all:
+/// the rate-limit error is returned straight away.
+fn retry_after(status: StatusCode, headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     if let Some(value) = headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
@@ -1062,7 +1084,9 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
             return target.duration_since(SystemTime::now()).ok();
         }
     }
-    parse_header(headers, "x-ratelimit-userreset").map(Duration::from_secs)
+    parse_header(headers, "x-ratelimit-userreset")
+        .filter(|_| status == StatusCode::TOO_MANY_REQUESTS)
+        .map(Duration::from_secs)
 }
 
 async fn sleep_before_retry(
@@ -1293,6 +1317,26 @@ mod tests {
     use super::{HackmdClient, HackmdError, NO_BODY, retry_after, snapshot};
     use crate::config::Config;
 
+    #[tokio::test]
+    async fn a_note_lock_is_kept_only_while_held_or_awaited() {
+        use futures_util::FutureExt;
+
+        let client = HackmdClient::new(Config::for_loopback_test("http://127.0.0.1:9/v1", None))
+            .expect("client should build");
+        let kept = || client.note_writes.lock().expect("map should lock").len();
+
+        drop(client.lock_note_writes("a").await);
+        let held = client.lock_note_writes("b").await;
+        assert_eq!(kept(), 1);
+
+        let mut waiter = Box::pin(client.lock_note_writes("b"));
+        assert!((&mut waiter).now_or_never().is_none());
+        drop(held);
+        drop(client.lock_note_writes("c").await);
+        assert_eq!(kept(), 2, "the waiter keeps b's lock");
+        drop(waiter.await);
+    }
+
     #[test]
     fn retry_delay_uses_hackmd_reset_header_as_fallback() {
         let mut headers = reqwest::header::HeaderMap::new();
@@ -1300,13 +1344,16 @@ mod tests {
             "x-ratelimit-userreset",
             reqwest::header::HeaderValue::from_static("4"),
         );
-        assert_eq!(retry_after(&headers), Some(Duration::from_secs(4)));
+        let limited = reqwest::StatusCode::TOO_MANY_REQUESTS;
+        let broken = reqwest::StatusCode::BAD_GATEWAY;
+        assert_eq!(retry_after(limited, &headers), Some(Duration::from_secs(4)));
+        assert_eq!(retry_after(broken, &headers), None);
 
         headers.insert(
             reqwest::header::RETRY_AFTER,
             reqwest::header::HeaderValue::from_static("2"),
         );
-        assert_eq!(retry_after(&headers), Some(Duration::from_secs(2)));
+        assert_eq!(retry_after(broken, &headers), Some(Duration::from_secs(2)));
     }
 
     use crate::{

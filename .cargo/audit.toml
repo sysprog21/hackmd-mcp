@@ -1,5 +1,5 @@
+# Advisories with no fix to take, by ID, each with the reason it is not ours to
+# fix. Drop an entry once its crate leaves Cargo.lock: cargo audit does not
+# report an ignore that no longer matches anything.
 [advisories]
-# chrono is unmaintained, but it is not ours to drop: rmcp and schemars (via
-# rmcp) depend on it unconditionally. Remove this entry once rmcp stops
-# requiring it. Every other warning still fails the audit.
-ignore = ["RUSTSEC-2026-0543"]
+ignore = []
