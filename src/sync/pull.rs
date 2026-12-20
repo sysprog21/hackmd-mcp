@@ -223,12 +223,29 @@ pub(crate) async fn pull_note(
         local_loss(files, &input, local.as_deref())?;
     }
     drop(local);
-    files.write_atomic(
+
+    // Before the write: a crash or a failed save after it must leave the file
+    // untracked, never tracked by the note whose body it no longer holds. A
+    // write that fails leaves the file as it was, so its records go back.
+    let retired =
+        files
+            .state()
+            .retire_displaced(&input.local_path, &note.workspace, &note.note_id)?;
+    if let Err(error) = files.write_atomic(
         &input.local_path,
         body.as_bytes(),
         input.create_parent_dirs,
         expect,
-    )?;
+    ) {
+        if let Err(restore) = files.state().restore(&retired) {
+            tracing::warn!(error = %restore, "could not restore the displaced sync record");
+        }
+        return Err(error.into());
+    }
+    // Only leftovers by now, so failing to remove them does not fail the pull.
+    if let Err(error) = files.state().discard(retired) {
+        tracing::warn!(%error, "could not remove a displaced sync baseline");
+    }
     let state = crate::local::offload(|| {
         TrackedNoteState::capture(
             note.note_id.clone(),
@@ -1030,6 +1047,32 @@ mod tests {
                 .baseline_body,
             "pushed body"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pull_whose_write_fails_leaves_the_other_note_tracked() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("temp directory should create");
+        let parent = directory.path().join("work");
+        fs::create_dir(&parent).expect("parent should create");
+        let local_path = parent.join("note.md");
+        fs::write(&local_path, "baseline").expect("local fixture should write");
+        let files =
+            crate::fixture::tracked_files(directory.path(), "other-id", &local_path, "baseline");
+        let mode = |mode| fs::set_permissions(&parent, fs::Permissions::from_mode(mode));
+        mode(0o500).expect("parent should become read-only");
+
+        let outcome = pull_over(&files, &local_path, "remote").await;
+        mode(0o700).expect("parent should become writable");
+
+        assert!(matches!(outcome, Err(PullNoteError::Access(_))));
+        let tracked = files
+            .state()
+            .load_for_local_path(&local_path)
+            .expect("the record should be back");
+        assert_eq!(tracked.state.internal_id, "other-id");
     }
 
     #[tokio::test]

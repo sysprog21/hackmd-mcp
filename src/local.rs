@@ -690,10 +690,7 @@ impl LocalFiles {
         // symlink as the final component resolves elsewhere, but the write
         // replaces the link itself, where it stands.
         let state_root = resolve_existing_prefix(&state_root);
-        let entry = match (path.parent(), path.file_name()) {
-            (Some(parent), Some(name)) => resolve_existing_prefix(parent).join(name),
-            _ => resolved.clone(),
-        };
+        let entry = resolve_entry(path);
         if resolved.starts_with(&state_root) || entry.starts_with(&state_root) {
             return Err(LocalAccessError::StateDirectory {
                 path: path.to_path_buf(),
@@ -892,6 +889,15 @@ impl LocalFiles {
             path: path.to_path_buf(),
             root: canonical.to_path_buf(),
         })
+    }
+}
+
+/// Where a write to `path` lands: the parent resolved, the final name kept,
+/// since the write replaces a symlink there rather than following it.
+pub(crate) fn resolve_entry(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => resolve_existing_prefix(parent).join(name),
+        _ => resolve_existing_prefix(path),
     }
 }
 
@@ -1190,6 +1196,9 @@ mod tests {
                 .allow_write(&directory.path().join("notes.md"))
                 .is_ok()
         );
+
+        // A path naming no file has no final entry to judge on its own.
+        assert!(files.allow_write(&abs("")).is_ok());
 
         // Through a directory that does not exist yet, `..` cannot be resolved,
         // so it is refused for writes even without a root.
