@@ -10,6 +10,7 @@ use std::{
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
 };
+use unicode_normalization::UnicodeNormalization;
 
 use cap_std::{ambient_authority, fs::Dir};
 use thiserror::Error;
@@ -343,6 +344,20 @@ fn is_default_ignorable(c: char) -> bool {
             | '\u{1D173}'..='\u{1D17A}'
             | '\u{E0000}'..='\u{E0FFF}'
     )
+}
+
+/// `Path::starts_with` as a filesystem that ignores case and Unicode
+/// normalization would answer it, for a `root` that may not exist yet and so
+/// cannot be canonicalized to one spelling.
+fn starts_with_folded(path: &Path, root: &Path) -> bool {
+    let fold = |component: Component<'_>| {
+        fold_name(&component.as_os_str().to_string_lossy())
+            .nfd()
+            .collect::<String>()
+    };
+    let mut components = path.components();
+    root.components()
+        .all(|expected| components.next().map(fold) == Some(fold(expected)))
 }
 
 /// Whether writing `path` could plant instructions an agent later follows.
@@ -691,7 +706,7 @@ impl LocalFiles {
         // replaces the link itself, where it stands.
         let state_root = resolve_existing_prefix(&state_root);
         let entry = resolve_entry(path);
-        if resolved.starts_with(&state_root) || entry.starts_with(&state_root) {
+        if starts_with_folded(&resolved, &state_root) || starts_with_folded(&entry, &state_root) {
             return Err(LocalAccessError::StateDirectory {
                 path: path.to_path_buf(),
             });
@@ -1196,6 +1211,21 @@ mod tests {
                 .allow_write(&directory.path().join("notes.md"))
                 .is_ok()
         );
+
+        // A case-insensitive filesystem opens these as the state directory.
+        for spelling in ["STATE", "State."] {
+            assert!(matches!(
+                files.allow_write(&directory.path().join(spelling).join("notes.md")),
+                Err(LocalAccessError::StateDirectory { .. })
+            ));
+        }
+
+        // APFS opens both spellings of an accented name as one directory.
+        let accented = LocalFiles::new(directory.path().join("\u{e9}tat"), None);
+        assert!(matches!(
+            accented.allow_write(&directory.path().join("e\u{301}tat/notes.md")),
+            Err(LocalAccessError::StateDirectory { .. })
+        ));
 
         // A path naming no file has no final entry to judge on its own.
         assert!(files.allow_write(&abs("")).is_ok());
