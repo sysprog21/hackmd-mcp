@@ -88,15 +88,31 @@ mod tests {
                              {("src/lib.rs", 1): False})
 
     def test_diff_insertions_deletions_and_multiple_files(self):
-        diff = '''+++ b/src/a.rs
+        diff = '''diff --git a/src/a.rs b/src/a.rs
++++ b/src/a.rs
 @@ -1 +1,2 @@
 @@ -7,2 +8,0 @@
+diff --git a/src/gone.rs b/src/gone.rs
 +++ /dev/null
 @@ -1,2 +0,0 @@
+diff --git a/src/b.rs b/src/b.rs
 +++ b/src/b.rs
 @@ -0,0 +1 @@
 '''
         self.assertEqual(GATE.changed_lines(diff), {("src/a.rs", 1), ("src/a.rs", 2), ("src/b.rs", 1)})
+
+    def test_added_lines_that_look_like_headers_do_not_redirect_later_hunks(self):
+        diff = '''diff --git a/src/a.rs b/src/a.rs
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -0,0 +1,3 @@
++++ /dev/null
++++ b/src/fake.rs
++++ x\u2028+++ /dev/null
+@@ -5,0 +9 @@
++x\u2028@@ -1 +100 @@
+'''
+        self.assertEqual(GATE.changed_lines(diff), {("src/a.rs", line) for line in (1, 2, 3, 9)})
 
     def test_diff_names_with_spaces_are_read_and_quoted_names_refused(self):
         self.assertEqual(GATE.changed_lines("+++ b/src/x y.rs\t\n@@ -0,0 +1 @@\n"), {("src/x y.rs", 1)})

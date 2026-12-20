@@ -18,7 +18,9 @@ TOKENS = re.compile(
 
 
 def git(*args):
-    return subprocess.check_output(["git", *args], text=True).strip()
+    # Decoded here: text mode would turn a lone CR inside an added line into a
+    # newline, and what follows it could then pass for a diff header.
+    return subprocess.check_output(["git", *args]).decode().strip()
 
 
 def excluded_lines(source):
@@ -115,14 +117,25 @@ def merge_reports(reports, sources):
 def changed_lines(diff):
     result = set()
     name = None
-    for row in diff.splitlines():
-        if row.startswith("+++ b/"):
-            # git ends the name with a tab when it contains a space.
-            name = row[6:].removesuffix("\t")
-        elif row == "+++ /dev/null":
+    header = True
+    # Split on newlines only: a form feed or U+2028 inside an added line must not
+    # start a new row that could pass for a header.
+    for row in diff.split("\n"):
+        # File headers sit between "diff --git" and the first hunk. Inside a
+        # hunk an added line starting "++ " reads exactly like one.
+        if row.startswith("diff --git "):
+            header = True
             name = None
-        elif row.startswith("+++ "):
-            raise ValueError(f"cannot read the changed file from {row!r}")
+        elif row.startswith("@@ "):
+            header = False
+        if header and row.startswith("+++ "):
+            if row.startswith("+++ b/"):
+                # git ends the name with a tab when it contains a space.
+                name = row[6:].removesuffix("\t")
+            elif row == "+++ /dev/null":
+                name = None
+            else:
+                raise ValueError(f"cannot read the changed file from {row!r}")
         elif name and (match := re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", row)):
             start = int(match[1])
             count = int(match[2]) if match[2] is not None else 1
